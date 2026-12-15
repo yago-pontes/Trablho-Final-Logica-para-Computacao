@@ -1,10 +1,17 @@
 from dataclasses import dataclass
 from fractions import Fraction
+from pathlib import Path
+import sys
+
+if not __package__:
+    _SRC_DIR = str(Path(__file__).resolve().parent.parent)
+    if _SRC_DIR not in sys.path:
+        sys.path.insert(0, _SRC_DIR)
 
 import pandas as pd
 import z3
 
-from tree_to_z3 import _rational
+from core.tree_to_z3 import _rational
 
 NUMERIC_FEATURES = {
     "person_age": "idade",
@@ -123,8 +130,8 @@ def domain_constraints(
 
 
 if __name__ == "__main__":
-    from decision_tree import MODEL_PATH, load_data, load_model, save_model, train
-    from tree_to_z3 import tree_to_z3
+    from core.decision_tree import MODEL_PATH, load_data, load_model, save_model, train
+    from core.tree_to_z3 import tree_to_z3
 
     if MODEL_PATH.exists():
         clf = load_model()

@@ -1,12 +1,19 @@
 from fractions import Fraction
 import operator
+from pathlib import Path
+import sys
+
+if not __package__:
+    _SRC_DIR = str(Path(__file__).resolve().parent.parent)
+    if _SRC_DIR not in sys.path:
+        sys.path.insert(0, _SRC_DIR)
 
 import pandas as pd
 import z3
 from sklearn.tree import DecisionTreeClassifier
 
-from constraints import NUMERIC_FEATURES, ONE_HOT_GROUPS, Constraint, dataset_bounds, domain_constraints
-from tree_to_z3 import Condition, TreeFormulas, _rational, tree_to_z3
+from core.constraints import NUMERIC_FEATURES, ONE_HOT_GROUPS, Constraint, dataset_bounds, domain_constraints
+from core.tree_to_z3 import Condition, TreeFormulas, _rational, tree_to_z3
 
 APPROVED, DENIED = 0, 1
 SOLVER_TIMEOUT_MS = 10_000
@@ -421,7 +428,7 @@ class CreditAnalysis:
 if __name__ == "__main__":
     import time
 
-    from decision_tree import MODEL_PATH, load_data, load_model, save_model, train
+    from core.decision_tree import MODEL_PATH, load_data, load_model, save_model, train
 
     if MODEL_PATH.exists():
         clf = load_model()

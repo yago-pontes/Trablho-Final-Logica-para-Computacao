@@ -14,7 +14,7 @@ from sklearn.metrics import (
 from sklearn.model_selection import train_test_split
 from sklearn.tree import DecisionTreeClassifier
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DATASET_PATH = PROJECT_ROOT / "data" / "credit_risk_dataset.csv"
 MODEL_PATH = PROJECT_ROOT / "models" / "decision_tree.joblib"
 TARGET_COLUMN = "loan_status"

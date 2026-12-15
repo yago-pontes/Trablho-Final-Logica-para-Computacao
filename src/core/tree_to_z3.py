@@ -149,7 +149,15 @@ def boundary_points(clf: DecisionTreeClassifier, X: pd.DataFrame) -> pd.DataFram
 
 
 if __name__ == "__main__":
-    from decision_tree import MODEL_PATH, load_data, load_model, save_model, train
+    from pathlib import Path
+    import sys
+
+    if not __package__:
+        _SRC_DIR = str(Path(__file__).resolve().parent.parent)
+        if _SRC_DIR not in sys.path:
+            sys.path.insert(0, _SRC_DIR)
+
+    from core.decision_tree import MODEL_PATH, load_data, load_model, save_model, train
 
     if MODEL_PATH.exists():
         clf = load_model()
