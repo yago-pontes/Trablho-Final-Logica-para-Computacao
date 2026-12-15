@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import itertools
 import json
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from urllib.parse import urlparse
 
 import ollama
@@ -203,6 +206,46 @@ def _choose_and_ensure_model(client: ollama.Client, installed: list[str], curren
             return None
 
 
+SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+@contextmanager
+def _loading_status(message: str):
+    if not sys.stdout.isatty():
+        print(message)
+        yield
+        return
+
+    stop = threading.Event()
+
+    def _animate() -> None:
+        for frame in itertools.cycle(SPINNER_FRAMES):
+            print(f"\r{frame} {message}", end="", flush=True)
+            if stop.wait(0.08):
+                break
+
+    thread = threading.Thread(target=_animate, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+        print("\r" + " " * (len(message) + 2) + "\r", end="", flush=True)
+
+
+def _preload_model(client: ollama.Client, model: str) -> bool:
+    try:
+        with _loading_status(f"Carregando {model}..."):
+            client.chat(model=model, messages=[])
+        return True
+    except KeyboardInterrupt:
+        print("Carregamento cancelado.")
+    except Exception as exc:
+        print(f"Falha ao carregar o modelo '{model}': {exc}")
+    return False
+
+
 def _load_analysis() -> CreditAnalysis:
     if MODEL_PATH.exists():
         clf = load_model()
@@ -240,12 +283,15 @@ def main() -> int:
     if not model:
         return 1
 
-    print("Carregando árvore de decisão e fórmulas Z3...")
     analysis = _load_analysis()
+    print()
+    if not _preload_model(client, model):
+        return 1
+
     assistant = CreditAssistant(analysis, model=model, client=client)
     debug = args.debug
 
-    print("\n=== Assistente de Análise de Crédito ===")
+    print("=== Assistente de Análise de Crédito ===")
     print(f"Modelo: {assistant.model}")
     print("Comandos: /dados  /limpar  /modelo  /debug  /sair")
 
@@ -284,7 +330,7 @@ def main() -> int:
                 )
                 continue
             chosen = _choose_and_ensure_model(client, installed, current=assistant.model)
-            if chosen:
+            if chosen and (_is_same_model(chosen, assistant.model) or _preload_model(client, chosen)):
                 assistant.model = chosen
                 print(f"Modelo alterado para: {assistant.model}")
             continue
