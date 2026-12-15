@@ -3,4 +3,5 @@ numpy
 scikit-learn
 z3-solver
 joblib
-python-dotenv
+ollama
+pydantic
