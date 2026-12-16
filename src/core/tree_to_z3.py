@@ -149,11 +149,11 @@ def boundary_points(clf: DecisionTreeClassifier, X: pd.DataFrame) -> pd.DataFram
 
 
 if __name__ == "__main__":
-    from pathlib import Path
+    from pathlib import Path as FilePath
     import sys
 
     if not __package__:
-        _SRC_DIR = str(Path(__file__).resolve().parent.parent)
+        _SRC_DIR = str(FilePath(__file__).resolve().parent.parent)
         if _SRC_DIR not in sys.path:
             sys.path.insert(0, _SRC_DIR)
 
