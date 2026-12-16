@@ -19,7 +19,8 @@ DATASET_PATH = PROJECT_ROOT / "data" / "credit_risk_dataset.csv"
 MODEL_PATH = PROJECT_ROOT / "models" / "decision_tree.joblib"
 TARGET_COLUMN = "loan_status"
 RANDOM_STATE = 42
-DEFAULT_MAX_DEPTH = 7
+DEFAULT_MAX_DEPTH = 9
+DEFAULT_CCP_ALPHA = 0.0002
 
 
 def load_data(dataset_path: Path = DATASET_PATH) -> tuple[pd.DataFrame, pd.Series]:
@@ -50,6 +51,7 @@ def load_data(dataset_path: Path = DATASET_PATH) -> tuple[pd.DataFrame, pd.Serie
 def train(
     dataset_path: Path = DATASET_PATH,
     max_depth: int = DEFAULT_MAX_DEPTH,
+    ccp_alpha: float = DEFAULT_CCP_ALPHA,
     test_size: float = 0.2,
     random_state: int = RANDOM_STATE,
 ) -> tuple[DecisionTreeClassifier, pd.DataFrame, pd.Series]:
@@ -58,7 +60,11 @@ def train(
         X, y, test_size=test_size, random_state=random_state, stratify=y
     )
 
-    clf = DecisionTreeClassifier(max_depth=max_depth, random_state=random_state)
+    clf = DecisionTreeClassifier(
+        max_depth=max_depth,
+        ccp_alpha=ccp_alpha,
+        random_state=random_state,
+    )
     clf.fit(X_train, y_train)
 
     return clf, X_test, y_test
