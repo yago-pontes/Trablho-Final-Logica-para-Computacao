@@ -76,12 +76,25 @@ _UNKNOWN_CUE = re.compile(
     re.I,
 )
 _MONTHLY_CUE = re.compile(r"\b(por\s+m[eê]s|mensa(?:l|is))\b|/m[eê]s", re.I)
+_NUMBER_CUE = re.compile(
+    r"\d|\b(zero|um|uma|dois|duas|tr[eê]s|quatro|cinco|seis|sete|oito|nove|dez|"
+    r"onze|doze|treze|catorze|quatorze|quinze|dezesseis|dezessete|dezoito|dezenove|"
+    r"vinte|trinta|quarenta|cinquenta|sessenta|setenta|oitenta|noventa|cem|cento|"
+    r"duzentos|trezentos|quatrocentos|quinhentos|mil|meio|meia)\b",
+    re.I,
+)
+_PERSONAL_CUE = re.compile(r"\b(pesso(?:al|ais)|uso\s+pr[oó]prio|particular(?:es)?)\b", re.I)
 
 
-class Extraction(BaseModel):
-    """Saída estruturada do estágio de compreensão (sem validar domínios; o Z3 valida)."""
+class IntentExtraction(BaseModel):
+    """Passo 1: classifica apenas a intenção do usuário."""
 
     acao: Action
+
+
+class DataExtraction(BaseModel):
+    """Passo 2: extrai apenas os dados de crédito (sem validar domínios; o Z3 valida)."""
+
     idade: float | None = None
     renda: float | None = None
     periodo_renda: IncomePeriod | None = None
@@ -97,62 +110,176 @@ class Extraction(BaseModel):
     nao_sabe: list[UnknownField] = Field(default_factory=list)
 
 
-EXTRACTOR_SYSTEM_PROMPT = """Você é um extrator de dados para um sistema de análise de crédito.
-Leia a mensagem do usuário e preencha SOMENTE o JSON seguindo o schema.
+class Extraction(DataExtraction):
+    """Saída estruturada completa do estágio de compreensão."""
 
-AÇÕES:
-- "analisar": usuário pede avaliação de empréstimo ou simula novo valor/condição.
-- "explicar": usuário pergunta por que foi aprovado ou negado.
-- "alternativa": usuário pergunta o que mudar para conseguir aprovação / baixo risco.
-- "maximizar": usuário pergunta qual o maior valor de empréstimo que pode conseguir.
-- "informar": usuário apenas fornece ou corrige dados que foram solicitados antes.
-- "reiniciar": usuário quer limpar os dados e começar nova simulação.
-- "conversar": saudação, agradecimento ou pergunta geral sobre o sistema sem dados novos.
+    acao: Action
 
-REGRAS RIGOROSAS:
-1. Extraia APENAS o que o usuário mencionou explicitamente na mensagem atual. Use null para tudo que não foi citado. NUNCA invente ou chute valores (especialmente classificacao_credito).
-2. Converta abreviações numéricas SOMENTE quando a palavra "mil" ou "k" aparecer explicitamente (ex.: "78 mil" -> 78000, "20 mil" -> 20000). Se NÃO houver "mil" nem "k", copie o número literalmente sem acrescentar zeros, mesmo que pareça baixo para um empréstimo (ex.: "empréstimo de 20" -> 20, "empréstimo de 50" -> 50, "empréstimo de 1500" -> 1500).
-3. Preserve valores estranhos ou negativos exatamente como informados (ex.: renda -1000, idade 200); a validação é feita depois.
-4. Renda: preencha renda com o número literal informado pelo usuário (NUNCA multiplique ou divida por 12) e periodo_renda com "MENSAL" (se disser "por mês" / "mensal") ou "ANUAL" (se disser "anual" / "por ano"). Se não mencionar renda, use null em ambos.
-5. Taxa de juros (taxa_juros): número em pontos percentuais (ex.: "11%" -> 11, "14,5%" -> 14.5).
-6. Proporção na renda (proporcao_renda): fração decimal (ex.: "50% da renda" -> 0.5, "25%" -> 0.25). Só preencha se o usuário informar essa proporção explicitamente.
-7. Inadimplência (inadimplencia_anterior): "nunca tive inadimplência" / "nome limpo" -> false; "já fiquei inadimplente" -> true; não citado -> null.
-8. Moradia: aluguel -> ALUGUEL; casa própria / quitada -> PROPRIA; financiada / hipoteca -> FINANCIADA; mora com pais / outro -> OUTRA.
-9. Finalidade: pessoal -> PESSOAL; estudar / faculdade / curso -> EDUCACAO; saúde / médico / cirurgia -> MEDICO; abrir negócio / empreender / investir -> NEGOCIOS; reforma / melhorar casa -> REFORMA; pagar/quitar/consolidar dívidas -> CONSOLIDACAO_DIVIDAS. Se o usuário disser apenas "empréstimo" sem indicar o motivo, deixe finalidade como null (não assuma PESSOAL).
-10. Só preencha nao_sabe se o usuário disser EXPLICITAMENTE que não sabe ou não tem um campo (ex.: "não sei minha classificação"). Nunca coloque em nao_sabe campos que o usuário apenas ainda não mencionou.
+
+ACTIONS_WITHOUT_DATA = frozenset({"conversar", "reiniciar", "explicar", "alternativa"})
+
+INTENT_SYSTEM_PROMPT = """Você é um classificador de intenção para um sistema de análise de crédito.
+Leia a mensagem do usuário e retorne SOMENTE {"acao": "..."} escolhendo UMA das 7 ações:
+
+- "analisar": usuário informa dados pessoais/financeiros ou pede um empréstimo com valor específico (ex.: "quero 10 mil", "preciso de 8 mil para cirurgia"), inclusive com valores estranhos ou negativos, quando NÃO há [Contexto] aguardando dados. Se o usuário informar um valor específico de empréstimo que deseja pedir, é SEMPRE "analisar" (NUNCA "maximizar").
+- "maximizar": usuário pergunta explicitamente qual o MAIOR VALOR ou LIMITE MÁXIMO de empréstimo que pode conseguir (sem informar um valor fixo desejado, mesmo que informe outros dados antes da pergunta).
+- "explicar": usuário pergunta POR QUE o pedido foi aprovado ou negado (motivo da decisão).
+- "alternativa": usuário pergunta O QUE MUDAR / ALTERAR / FAZER para conseguir aprovação ou baixo risco.
+- "informar": há [Contexto: aguardando dados...] e o usuário responde com dados pedidos ou diz não saber algum campo.
+- "reiniciar": SOMENTE quando o usuário pedir explicitamente para limpar, apagar ou recomeçar a simulação do zero. Nunca use "reiniciar" só porque um número parece inválido ou negativo.
+- "conversar": saudação, agradecimento, pergunta geral sobre como o sistema funciona (sem informar dados), OU qualquer pedido fora de empréstimos (programação, receitas, política, dúvidas gerais etc.).
 
 EXEMPLOS:
-Entrada: "Tenho 32 anos, renda anual de 78 mil e trabalho há cinco anos. Quero solicitar um empréstimo pessoal de 15 mil. Nunca tive problemas de inadimplência."
-Saída: {"acao":"analisar","idade":32,"renda":78000,"periodo_renda":"ANUAL","tempo_emprego":5,"finalidade":"PESSOAL","valor_emprestimo":15000,"inadimplencia_anterior":false,"nao_sabe":[]}
+Entrada: "Tenho 22 anos e renda de 5900 por mês."
+Saída: {"acao":"analisar"}
 
-Entrada: "Tenho 28 anos e quero solicitar 20 mil para estudar."
-Saída: {"acao":"analisar","idade":28,"finalidade":"EDUCACAO","valor_emprestimo":20000,"nao_sabe":[]}
+Entrada: "Pago aluguel e tenho 29 anos."
+Saída: {"acao":"analisar"}
 
-Entrada: "Meu empréstimo foi classificado como de alto risco. O que precisaria mudar para que fosse classificado como de baixo risco?"
-Saída: {"acao":"alternativa","nao_sabe":[]}
+Entrada: "Taxa de juros de 12% e nota C."
+Saída: {"acao":"analisar"}
 
-Entrada: "Tenho renda anual de 60 mil, 30 anos e nunca tive inadimplência. Qual é o maior empréstimo pessoal que poderia solicitar sem receber uma classificação de alto risco?"
-Saída: {"acao":"maximizar","idade":30,"renda":60000,"periodo_renda":"ANUAL","finalidade":"PESSOAL","inadimplencia_anterior":false,"nao_sabe":[]}
+Entrada: "Preciso de 12 mil para reformar a casa."
+Saída: {"acao":"analisar"}
 
-Entrada: "[Contexto: aguardando dados para maximizar — campos pedidos: moradia, tempo_emprego, classificacao_credito]\nMensagem: Pago aluguel, trabalho há 4 anos e não sei minha classificação."
-Saída: {"acao":"informar","moradia":"ALUGUEL","tempo_emprego":4,"nao_sabe":["classificacao_credito"]}
+Entrada: "Tenho 32 anos, renda anual de 78 mil e quero um empréstimo pessoal de 15 mil."
+Saída: {"acao":"analisar"}
 
-Entrada: "[Contexto: aguardando dados para analisar — campos pedidos: classificacao_credito]\nMensagem: classificação de risco D"
-Saída: {"acao":"informar","classificacao_credito":"D","nao_sabe":[]}
+Entrada: "Tenho 180 anos e renda de -500."
+Saída: {"acao":"analisar"}
 
-Entrada: "Ganho 5 mil por mês, quero 15 mil com proporção de 50% da renda."
-Saída: {"acao":"analisar","renda":5000,"periodo_renda":"MENSAL","valor_emprestimo":15000,"proporcao_renda":0.5,"nao_sabe":[]}
+Entrada: "Tenho 35 anos, ganho 80 mil por ano e nunca tive inadimplência. Qual o maior empréstimo para abrir um negócio que consigo?"
+Saída: {"acao":"maximizar"}
+
+Entrada: "Qual o maior valor de empréstimo que eu consigo com esse perfil?"
+Saída: {"acao":"maximizar"}
+
+Entrada: "Por que meu pedido foi negado?"
+Saída: {"acao":"explicar"}
+
+Entrada: "Foi negado. O que eu preciso mudar para conseguir aprovação?"
+Saída: {"acao":"alternativa"}
+
+Entrada: "[Contexto: aguardando dados para analisar — campos pedidos: moradia, finalidade, valor_emprestimo]\nMensagem: Quero 15 mil para estudar."
+Saída: {"acao":"informar"}
+
+Entrada: "[Contexto: aguardando dados para maximizar — campos pedidos: moradia, tempo_emprego, classificacao_credito]\nMensagem: Trabalho há 4 anos e não sei minha classificação."
+Saída: {"acao":"informar"}
+
+Entrada: "Quero limpar tudo e começar de novo."
+Saída: {"acao":"reiniciar"}
+
+Entrada: "Olá, quais dados você precisa para simular?"
+Saída: {"acao":"conversar"}
+
+Entrada: "Me ajude a escrever um código em Python."
+Saída: {"acao":"conversar"}
+"""
+
+DATA_SYSTEM_PROMPT = """Você é um extrator de dados de crédito. Preencha SOMENTE o JSON do schema.
+
+REGRAS:
+1. Extraia APENAS o que foi dito explicitamente na mensagem atual. Use null para o restante; nunca chute ou copie valores dos exemplos.
+2. Só multiplique por 1000 se "mil" ou "k" aparecer explicitamente ("78 mil" -> 78000). Sem "mil"/"k", copie o número exato ("empréstimo de 50" -> 50, "2500" -> 2500).
+3. Preserve valores negativos ou estranhos exatamente como informados (ex.: idade 200, renda -500).
+4. Renda (renda e periodo_renda): preencha SOMENTE quando citar renda/salário/ganho/faturamento. Copie o número literal SEM multiplicar ou dividir por 12. periodo_renda: "MENSAL" ("por mês"/"mensal") ou "ANUAL" ("anual"/"por ano").
+5. taxa_juros: pontos percentuais ("14,5%" -> 14.5). proporcao_renda: fração decimal ("50% da renda" -> 0.5), só se citada explicitamente.
+6. inadimplencia_anterior: "nunca tive"/"nome limpo" -> false; "já fiquei inadimplente" -> true; não citado -> null.
+7. moradia: aluguel -> ALUGUEL; casa própria/quitada -> PROPRIA; financiada/hipoteca -> FINANCIADA; mora com pais/cedida/outro -> OUTRA; não citada -> null.
+8. finalidade: "empréstimo pessoal"/pessoal -> PESSOAL; estudar/curso -> EDUCACAO; saúde/médico/cirurgia -> MEDICO; abrir negócio/empreender -> NEGOCIOS; reforma/melhorar casa -> REFORMA; pagar/consolidar dívidas -> CONSOLIDACAO_DIVIDAS. Se disser apenas "empréstimo" sem motivo, use null.
+9. classificacao_credito: "A" a "G" se citar nota/classificação/grade; senão null.
+10. nao_sabe: inclua SOMENTE campos que o usuário disse explicitamente não saber. Campos apenas omitidos NÃO entram.
+
+EXEMPLOS:
+Entrada: "Tenho 32 anos, renda anual de 78 mil e trabalho há cinco anos. Quero um empréstimo pessoal de 15 mil. Nunca tive inadimplência."
+Saída: {"idade":32,"renda":78000,"periodo_renda":"ANUAL","moradia":null,"tempo_emprego":5,"finalidade":"PESSOAL","classificacao_credito":null,"valor_emprestimo":15000,"taxa_juros":null,"proporcao_renda":null,"inadimplencia_anterior":false,"tempo_historico_credito":null,"nao_sabe":[]}
+
+Entrada: "Quero um empréstimo de 50, taxa de juros de 12% e tenho nota C."
+Saída: {"idade":null,"renda":null,"periodo_renda":null,"moradia":null,"tempo_emprego":null,"finalidade":null,"classificacao_credito":"C","valor_emprestimo":50,"taxa_juros":12,"proporcao_renda":null,"inadimplencia_anterior":null,"tempo_historico_credito":null,"nao_sabe":[]}
+
+Entrada: "Ganho 3200 por mês, pago aluguel e quero 12 mil com proporção de 25% da renda."
+Saída: {"idade":null,"renda":3200,"periodo_renda":"MENSAL","moradia":"ALUGUEL","tempo_emprego":null,"finalidade":null,"classificacao_credito":null,"valor_emprestimo":12000,"taxa_juros":null,"proporcao_renda":0.25,"inadimplencia_anterior":null,"tempo_historico_credito":null,"nao_sabe":[]}
+
+Entrada: "[Contexto: aguardando dados para maximizar — campos pedidos: moradia, tempo_emprego, classificacao_credito]\nMensagem: Trabalho há 4 anos e não sei minha classificação."
+Saída: {"idade":null,"renda":null,"periodo_renda":null,"moradia":null,"tempo_emprego":4,"finalidade":null,"classificacao_credito":null,"valor_emprestimo":null,"taxa_juros":null,"proporcao_renda":null,"inadimplencia_anterior":null,"tempo_historico_credito":null,"nao_sabe":["classificacao_credito"]}
+
+Entrada: "Qual é o maior valor de empréstimo que posso conseguir com esse perfil?"
+Saída: {"idade":null,"renda":null,"periodo_renda":null,"moradia":null,"tempo_emprego":null,"finalidade":null,"classificacao_credito":null,"valor_emprestimo":null,"taxa_juros":null,"proporcao_renda":null,"inadimplencia_anterior":null,"tempo_historico_credito":null,"nao_sabe":[]}
 """
 
 
-def _extraction_schema() -> dict:
-    """Exige todas as chaves (aceitando null) para o modelo 2B avaliar todos os campos sem pular nenhum."""
-    schema = Extraction.model_json_schema()
+def _require_all(model_cls: type[BaseModel]) -> dict:
+    """Exige todas as chaves (aceitando null) para o modelo local avaliar todos os campos sem pular nenhum."""
+    schema = model_cls.model_json_schema()
     schema["required"] = list(schema["properties"].keys())
     return schema
 
 
-EXTRACTION_SCHEMA = _extraction_schema()
+INTENT_SCHEMA = _require_all(IntentExtraction)
+DATA_SCHEMA = _require_all(DataExtraction)
+
+
+def _clean_json(raw: str) -> str:
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`").removeprefix("json").strip()
+    return cleaned
+
+
+def _format_user_content(
+    message: str,
+    pending_action: str | None = None,
+    last_asked: list[str] | None = None,
+) -> str:
+    if not pending_action and not last_asked:
+        return message
+    asked_fields = [ATTRIBUTE_TO_FIELD[a] for a in (last_asked or []) if a in ATTRIBUTE_TO_FIELD]
+    parts = []
+    if pending_action:
+        parts.append(f"aguardando dados para {pending_action}")
+    if asked_fields:
+        parts.append("campos pedidos: " + ", ".join(asked_fields))
+    return f"[Contexto: {' — '.join(parts)}]\nMensagem: {message}"
+
+
+def classify_intent(
+    user_content: str,
+    *,
+    client: ollama.Client,
+    model: str = DEFAULT_MODEL,
+) -> Action:
+    response = client.chat(
+        model=model,
+        messages=[
+            {"role": "system", "content": INTENT_SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
+        ],
+        format=INTENT_SCHEMA,
+        think=False,
+        options={"temperature": 0, "num_ctx": 4096},
+    )
+    raw = _clean_json(response.message.content or "")
+    return IntentExtraction.model_validate_json(raw).acao
+
+
+def extract_data(
+    user_content: str,
+    *,
+    client: ollama.Client,
+    model: str = DEFAULT_MODEL,
+) -> DataExtraction:
+    response = client.chat(
+        model=model,
+        messages=[
+            {"role": "system", "content": DATA_SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
+        ],
+        format=DATA_SCHEMA,
+        think=False,
+        options={"temperature": 0, "num_ctx": 4096},
+    )
+    raw = _clean_json(response.message.content or "")
+    return DataExtraction.model_validate_json(raw)
 
 
 def extract(
@@ -163,30 +290,12 @@ def extract(
     pending_action: str | None = None,
     last_asked: list[str] | None = None,
 ) -> Extraction:
-    user_content = message
-    if pending_action or last_asked:
-        asked_fields = [ATTRIBUTE_TO_FIELD[a] for a in (last_asked or []) if a in ATTRIBUTE_TO_FIELD]
-        parts = []
-        if pending_action:
-            parts.append(f"aguardando dados para {pending_action}")
-        if asked_fields:
-            parts.append("campos pedidos: " + ", ".join(asked_fields))
-        user_content = f"[Contexto: {' — '.join(parts)}]\nMensagem: {message}"
-
-    response = client.chat(
-        model=model,
-        messages=[
-            {"role": "system", "content": EXTRACTOR_SYSTEM_PROMPT},
-            {"role": "user", "content": user_content},
-        ],
-        format=EXTRACTION_SCHEMA,
-        think=False,
-        options={"temperature": 0},
-    )
-    raw = (response.message.content or "").strip()
-    if raw.startswith("```"):
-        raw = raw.strip("`").removeprefix("json").strip()
-    return Extraction.model_validate_json(raw)
+    user_content = _format_user_content(message, pending_action, last_asked)
+    action = classify_intent(user_content, client=client, model=model)
+    if action in ACTIONS_WITHOUT_DATA:
+        return Extraction(acao=action)
+    data = extract_data(user_content, client=client, model=model)
+    return Extraction(acao=action, **data.model_dump())
 
 
 def extraction_to_facts(
@@ -196,11 +305,12 @@ def extraction_to_facts(
 ) -> tuple[dict[str, float], set[str], list[str]]:
     facts: dict[str, float] = {}
     notes: list[str] = []
+    has_number = not raw_message or bool(_NUMBER_CUE.search(raw_message))
 
-    if extraction.idade is not None:
+    if has_number and extraction.idade is not None:
         facts["person_age"] = extraction.idade
 
-    if extraction.renda is not None:
+    if has_number and extraction.renda is not None:
         is_monthly = extraction.periodo_renda == "MENSAL" or (
             extraction.periodo_renda is None and bool(_MONTHLY_CUE.search(raw_message))
         )
@@ -214,18 +324,18 @@ def extraction_to_facts(
         else:
             facts["person_income"] = extraction.renda
 
-    if extraction.tempo_emprego is not None:
+    if has_number and extraction.tempo_emprego is not None:
         facts["person_emp_length"] = extraction.tempo_emprego
-    if extraction.valor_emprestimo is not None:
+    if has_number and extraction.valor_emprestimo is not None:
         facts["loan_amnt"] = extraction.valor_emprestimo
-    if extraction.taxa_juros is not None:
+    if has_number and extraction.taxa_juros is not None:
         facts["loan_int_rate"] = extraction.taxa_juros
-    if extraction.tempo_historico_credito is not None:
+    if has_number and extraction.tempo_historico_credito is not None:
         facts["cb_person_cred_hist_length"] = extraction.tempo_historico_credito
     if extraction.inadimplencia_anterior is not None:
         facts["cb_person_default_on_file"] = 1 if extraction.inadimplencia_anterior else 0
 
-    if extraction.proporcao_renda is not None:
+    if has_number and extraction.proporcao_renda is not None:
         ratio = extraction.proporcao_renda
         # Corrige quando o modelo retorna pontos percentuais (ex.: 50 para "50%") em vez de fração (0.5).
         num_pattern = re.escape(f"{ratio:g}").replace(r"\.", r"[.,]")
@@ -236,7 +346,8 @@ def extraction_to_facts(
     if extraction.moradia is not None:
         facts["PHO_" + HOME_OWNERSHIP_MAP[extraction.moradia]] = 1
     if extraction.finalidade is not None:
-        facts["LI_" + LOAN_INTENT_MAP[extraction.finalidade]] = 1
+        if extraction.finalidade != "PESSOAL" or not raw_message or _PERSONAL_CUE.search(raw_message):
+            facts["LI_" + LOAN_INTENT_MAP[extraction.finalidade]] = 1
     if extraction.classificacao_credito is not None:
         facts["LG_" + extraction.classificacao_credito] = 1
 
