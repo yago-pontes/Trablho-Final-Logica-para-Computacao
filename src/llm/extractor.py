@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 from core.credit_analysis import _br, attribute_of
 
-DEFAULT_MODEL = "qwen3.5:2b"
+DEFAULT_MODEL = "gemma4-unsloth:e2b"
 
 Action = Literal[
     "analisar",

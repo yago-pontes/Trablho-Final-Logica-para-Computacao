@@ -515,7 +515,7 @@ class CreditAssistant:
             messages=messages,
             stream=True,
             think=False,
-            options={"temperature": temperature},
+            options={"temperature": temperature, "num_ctx": 4096},
         )
         chunks: list[str] = []
         for chunk in stream:

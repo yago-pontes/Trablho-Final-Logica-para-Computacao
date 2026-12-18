@@ -5,20 +5,42 @@ import atexit
 import itertools
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
 from urllib.parse import urlparse
 
+import httpx
 import ollama
 
 from core.credit_analysis import CreditAnalysis
 from core.decision_tree import MODEL_PATH, load_data, load_model, save_model, train
 from llm.assistant import CreditAssistant, format_profile
 from llm.extractor import DEFAULT_MODEL
+
+
+DEFAULT_MODEL_REPO_URL = "https://huggingface.co/unsloth/gemma-4-E2B-it-qat-GGUF/resolve/main"
+DEFAULT_MODEL_FILES = (
+    "gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf",
+    "MTP/mtp-gemma-4-E2B-it-Q8_0.gguf",
+)
+DEFAULT_MODEL_MODELFILE = """\
+FROM ./gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf
+DRAFT ./mtp-gemma-4-E2B-it-Q8_0.gguf
+TEMPLATE {{ .Prompt }}
+RENDERER gemma4
+PARSER gemma4
+PARAMETER draft_num_predict 3
+PARAMETER temperature 1
+PARAMETER top_k 64
+PARAMETER top_p 0.95
+PARAMETER stop "<turn|>"
+"""
 
 
 def _installed_models(client: ollama.Client) -> list[str]:
@@ -98,51 +120,67 @@ def _start_local_ollama(client: ollama.Client, timeout_s: float = 10.0) -> list[
     return None
 
 
-def _confirm_and_pull(client: ollama.Client, model: str) -> bool:
+def _download_file(url: str, dest: Path) -> None:
+    completed = 0
+    with httpx.stream("GET", url, follow_redirects=True, timeout=60.0) as response:
+        response.raise_for_status()
+        total = int(response.headers.get("content-length") or 0)
+        try:
+            with dest.open("wb") as file:
+                for chunk in response.iter_bytes(1024 * 1024):
+                    file.write(chunk)
+                    completed += len(chunk)
+                    mb = completed / (1024 * 1024)
+                    progress = (
+                        f"{min(100.0, completed / total * 100):5.1f}% ({mb:.0f}/{total / (1024 * 1024):.0f} MB)"
+                        if total
+                        else f"{mb:.0f} MB"
+                    )
+                    print(f"\r  {dest.name}: {progress}", end="", flush=True)
+        finally:
+            if completed:
+                print()
+        if total and completed != total:
+            raise RuntimeError(f"Download incompleto ({completed}/{total} bytes).")
+
+
+def _confirm_and_install_default_model(model: str) -> bool:
     print(f"Modelo '{model}' não encontrado localmente no Ollama.")
     try:
-        answer = input(f"Deseja baixar '{model}' agora? [s/N]: ").strip().lower()
+        answer = input(f"Deseja baixar e instalar '{model}' do Hugging Face agora? [s/N]: ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         print()
         return False
 
     if answer not in ("s", "sim", "y", "yes"):
-        print(f"Download cancelado. Para baixar manualmente: ollama pull {model}")
+        print(f"Download cancelado. Origem: {DEFAULT_MODEL_REPO_URL}")
         return False
 
-    print(f"Baixando '{model}'...")
-    last_status = ""
-    showing_bar = False
+    ollama_bin = shutil.which("ollama")
+    if not ollama_bin:
+        print("CLI do Ollama não encontrado no PATH. Instale primeiro:", _install_hint())
+        return False
+
     try:
-        for progress in client.pull(model, stream=True):
-            status = progress.status or ""
-            total = progress.total
-            completed = progress.completed
-            if total and completed is not None:
-                pct = min(100.0, completed / total * 100)
-                done_mb = completed / (1024 * 1024)
-                total_mb = total / (1024 * 1024)
-                print(f"\r  {status}: {pct:5.1f}% ({done_mb:.0f}/{total_mb:.0f} MB)", end="", flush=True)
-                showing_bar = True
-            elif status and status != last_status:
-                if showing_bar:
-                    print()
-                    showing_bar = False
-                print(f"  {status}")
-            last_status = status
-        if showing_bar:
-            print()
+        with tempfile.TemporaryDirectory(prefix="ollama-gemma4-") as tmpdir:
+            tmp_path = Path(tmpdir)
+            for rel_path in DEFAULT_MODEL_FILES:
+                _download_file(f"{DEFAULT_MODEL_REPO_URL}/{rel_path}", tmp_path / Path(rel_path).name)
+
+            (tmp_path / "Modelfile").write_text(DEFAULT_MODEL_MODELFILE, encoding="utf-8", newline="\n")
+            print(f"Instalando '{model}' no Ollama...")
+            proc = subprocess.run([ollama_bin, "create", model, "-f", "Modelfile"], cwd=tmpdir, check=False)
+            if proc.returncode != 0:
+                print(f"Falha ao instalar '{model}' no Ollama (código {proc.returncode}).")
+                return False
+
         print(f"Modelo '{model}' pronto!")
         return True
     except KeyboardInterrupt:
-        if showing_bar:
-            print()
-        print("Download interrompido pelo usuário.")
+        print("Instalação interrompida pelo usuário.")
         return False
     except Exception as exc:
-        if showing_bar:
-            print()
-        print(f"Falha ao baixar '{model}': {exc}")
+        print(f"Falha ao baixar/instalar '{model}': {exc}")
         return False
 
 
@@ -189,18 +227,18 @@ def _choose_model(installed: list[str], current: str | None = None) -> str | Non
         print(f"Opção inválida. Digite um número de 1 a {len(options)}.")
 
 
-def _ensure_model(client: ollama.Client, model: str, installed: list[str]) -> bool:
+def _ensure_model(model: str, installed: list[str]) -> bool:
     if _model_available(model, installed):
         return True
-    return _confirm_and_pull(client, model)
+    return _confirm_and_install_default_model(model)
 
 
-def _choose_and_ensure_model(client: ollama.Client, installed: list[str], current: str | None = None) -> str | None:
+def _choose_and_ensure_model(installed: list[str], current: str | None = None) -> str | None:
     while True:
         model = _choose_model(installed, current)
         if not model:
             return None
-        if _ensure_model(client, model, installed):
+        if _ensure_model(model, installed):
             return model
         if not installed:
             return None
@@ -279,7 +317,7 @@ def main() -> int:
     if installed is None:
         return 1
 
-    model = _choose_and_ensure_model(client, installed)
+    model = _choose_and_ensure_model(installed)
     if not model:
         return 1
 
@@ -329,7 +367,7 @@ def main() -> int:
                     "Para usar outro modelo, instale-o via `ollama pull <modelo>`."
                 )
                 continue
-            chosen = _choose_and_ensure_model(client, installed, current=assistant.model)
+            chosen = _choose_and_ensure_model(installed, current=assistant.model)
             if chosen and (_is_same_model(chosen, assistant.model) or _preload_model(client, chosen)):
                 assistant.model = chosen
                 print(f"Modelo alterado para: {assistant.model}")
